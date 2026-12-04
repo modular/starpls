@@ -340,14 +340,15 @@ pub(crate) fn lower_to_code_flow_graph(module: &Module, scopes: &Scopes) -> Code
 }
 
 #[salsa::tracked]
-pub(crate) struct CodeFlowGraphResult {
-    #[return_ref]
+pub(crate) struct CodeFlowGraphResult<'db> {
+    #[returns(ref)]
+    #[tracked]
     pub(crate) cfg: CodeFlowGraph,
 }
 
 #[allow(unused)]
-#[salsa::tracked]
-pub(crate) fn code_flow_graph(db: &dyn Db, file: File) -> CodeFlowGraphResult {
+#[salsa::tracked(returns(clone))]
+pub(crate) fn code_flow_graph(db: &dyn Db, file: File) -> CodeFlowGraphResult<'_> {
     let info = lower(db, file);
     let scopes = module_scopes(db, file);
     let cfg = lower_to_code_flow_graph(info.module(db), scopes.scopes(db));

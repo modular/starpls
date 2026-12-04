@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
-use salsa::ParallelDatabase;
+use salsa::Setter;
 use starpls_bazel::APIContext;
 use starpls_bazel::Builtins;
 use starpls_common::Db;
@@ -56,7 +56,8 @@ mod util;
 
 pub type Cancellable<T> = Result<T, Cancelled>;
 
-#[salsa::db(starpls_common::Jar, starpls_hir::Jar)]
+#[salsa::db]
+#[derive(Clone)]
 pub(crate) struct Database {
     builtin_defs: Arc<DashMap<Dialect, BuiltinDefs>>,
     storage: salsa::Storage<Self>,
@@ -88,22 +89,10 @@ impl Database {
     }
 }
 
+#[salsa::db]
 impl salsa::Database for Database {}
 
-impl salsa::ParallelDatabase for Database {
-    fn snapshot(&self) -> salsa::Snapshot<Self> {
-        salsa::Snapshot::new(Database {
-            builtin_defs: self.builtin_defs.clone(),
-            files: self.files.clone(),
-            gcx: self.gcx.clone(),
-            loader: self.loader.clone(),
-            storage: self.storage.snapshot(),
-            prelude_file: self.prelude_file,
-            all_workspace_targets: self.all_workspace_targets.clone(),
-        })
-    }
-}
-
+#[salsa::db]
 impl starpls_common::Db for Database {
     fn create_file(
         &mut self,
@@ -200,6 +189,7 @@ impl starpls_common::Db for Database {
     }
 }
 
+#[salsa::db]
 impl starpls_hir::Db for Database {
     fn set_builtin_defs(&mut self, dialect: Dialect, builtins: Builtins, rules: Builtins) {
         let defs = match self.builtin_defs.entry(dialect) {
@@ -313,7 +303,7 @@ impl Analysis {
 
     pub fn snapshot(&self) -> AnalysisSnapshot {
         AnalysisSnapshot {
-            db: self.db.snapshot(),
+            db: self.db.clone(),
         }
     }
 
@@ -346,7 +336,7 @@ impl Analysis {
 }
 
 pub struct AnalysisSnapshot {
-    db: salsa::Snapshot<Database>,
+    db: Database,
 }
 
 impl AnalysisSnapshot {
