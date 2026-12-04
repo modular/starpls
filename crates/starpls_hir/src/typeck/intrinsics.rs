@@ -16,14 +16,23 @@ use crate::Db;
 use crate::Name;
 
 #[salsa::tracked]
-pub(crate) struct Intrinsics {
-    #[return_ref]
+pub(crate) struct Intrinsics<'db> {
+    #[returns(ref)]
+    #[tracked]
     pub(crate) types: IntrinsicTypes,
 
     // Base classes for types with fields/methods.
+    #[tracked]
+    #[returns(clone)]
     pub(crate) string_base_class: IntrinsicClass,
+    #[tracked]
+    #[returns(clone)]
     pub(crate) bytes_base_class: IntrinsicClass,
+    #[tracked]
+    #[returns(clone)]
     pub(crate) list_base_class: IntrinsicClass,
+    #[tracked]
+    #[returns(clone)]
     pub(crate) dict_base_class: IntrinsicClass,
 }
 
@@ -65,15 +74,17 @@ impl Default for IntrinsicTypes {
     }
 }
 
-#[salsa::tracked]
+#[salsa::interned(debug, unsafe(no_lifetime), revisions = usize::MAX)]
 pub(crate) struct IntrinsicClass {
+    #[returns(clone)]
     pub(crate) name: Name,
+    #[returns(clone)]
     pub(crate) num_vars: usize,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) fields: Vec<IntrinsicField>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct IntrinsicField {
     pub(crate) name: Name,
     pub(crate) doc: String,
@@ -91,13 +102,14 @@ impl IntrinsicField {
 }
 
 #[salsa::tracked]
-pub(crate) struct IntrinsicFieldTypes {
-    #[return_ref]
+pub(crate) struct IntrinsicFieldTypes<'db> {
+    #[returns(ref)]
+    #[tracked]
     pub(crate) field_tys: Vec<Binders>,
 }
 
-#[salsa::tracked]
-pub(crate) fn intrinsic_field_types(db: &dyn Db, class: IntrinsicClass) -> IntrinsicFieldTypes {
+#[salsa::tracked(returns(clone))]
+pub(crate) fn intrinsic_field_types(db: &dyn Db, class: IntrinsicClass) -> IntrinsicFieldTypes<'_> {
     let field_tys = class
         .fields(db)
         .iter()
@@ -107,20 +119,25 @@ pub(crate) fn intrinsic_field_types(db: &dyn Db, class: IntrinsicClass) -> Intri
 }
 
 #[salsa::tracked]
-pub(crate) struct IntrinsicFunctions {
-    #[return_ref]
+pub(crate) struct IntrinsicFunctions<'db> {
+    #[returns(ref)]
+    #[tracked]
     pub functions: FxHashMap<Name, IntrinsicFunction>,
 }
 
-#[salsa::tracked]
+#[salsa::interned(debug, unsafe(no_lifetime), revisions = usize::MAX)]
 pub(crate) struct IntrinsicFunction {
+    #[returns(clone)]
     pub name: Name,
-    #[return_ref]
+    #[returns(ref)]
     pub doc: String,
+    #[returns(clone)]
     pub num_vars: usize,
-    #[return_ref]
+    #[returns(ref)]
     pub params: Vec<IntrinsicFunctionParam>,
+    #[returns(clone)]
     pub ret_ty: Ty,
+    #[returns(clone)]
     is_dict_constructor: bool,
 }
 
@@ -219,8 +236,8 @@ impl IntrinsicFunctionParam {
     }
 }
 
-#[salsa::tracked]
-pub(crate) fn intrinsic_functions(db: &dyn Db) -> IntrinsicFunctions {
+#[salsa::tracked(returns(clone))]
+pub(crate) fn intrinsic_functions(db: &dyn Db) -> IntrinsicFunctions<'_> {
     // TODO(withered-magic): Many of these signatures are wrong
     // since the implementation of Starlark's type system is still
     // heavily WIP. For example, for the `list` intrinsic, we need to
@@ -783,8 +800,8 @@ zip(range(10), ["a", "b", "c"])         # [(0, "a"), (1, "b"), (2, "c")]
     IntrinsicFunctions::new(db, functions)
 }
 
-#[salsa::tracked]
-pub(crate) fn intrinsic_types(db: &dyn Db) -> Intrinsics {
+#[salsa::tracked(returns(clone))]
+pub(crate) fn intrinsic_types(db: &dyn Db) -> Intrinsics<'_> {
     Intrinsics::new(
         db,
         Default::default(),

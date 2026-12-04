@@ -5,6 +5,7 @@ use std::sync::Arc;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use rustc_hash::FxHashMap;
+use salsa::Setter;
 use starpls_bazel::APIContext;
 use starpls_bazel::Builtins;
 use starpls_common::File;
@@ -24,8 +25,8 @@ use crate::Dialect;
 use crate::GlobalContext;
 use crate::InferenceOptions;
 
-#[derive(Default)]
-#[salsa::db(starpls_common::Jar, crate::Jar)]
+#[derive(Default, Clone)]
+#[salsa::db]
 pub(crate) struct TestDatabase {
     builtin_defs: Arc<DashMap<Dialect, BuiltinDefs>>,
     storage: salsa::Storage<Self>,
@@ -35,8 +36,10 @@ pub(crate) struct TestDatabase {
     pub(crate) gcx: Arc<GlobalContext>,
 }
 
+#[salsa::db]
 impl salsa::Database for TestDatabase {}
 
+#[salsa::db]
 impl starpls_common::Db for TestDatabase {
     fn create_file(
         &mut self,
@@ -97,6 +100,7 @@ impl starpls_common::Db for TestDatabase {
     }
 }
 
+#[salsa::db]
 impl crate::Db for TestDatabase {
     fn set_builtin_defs(&mut self, dialect: Dialect, builtins: Builtins, rules: Builtins) {
         let defs = match self.builtin_defs.entry(dialect) {

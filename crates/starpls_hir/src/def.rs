@@ -361,10 +361,11 @@ impl Param {
     }
 }
 
-#[salsa::tracked]
+#[salsa::interned(debug, unsafe(no_lifetime), revisions = usize::MAX)]
 pub struct LoadStmt {
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) module: Box<str>,
+    #[returns(clone)]
     pub(crate) ptr: SyntaxNodePtr,
 }
 
@@ -466,21 +467,26 @@ impl fmt::Display for Name {
     }
 }
 
-#[salsa::interned]
+#[salsa::interned(debug, unsafe(no_lifetime), revisions = usize::MAX)]
 pub(crate) struct InternedString {
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) value: Box<str>,
 }
 
 /// Used for both function definitions and lambda expressions.
-#[salsa::tracked]
+#[salsa::interned(debug, unsafe(no_lifetime), revisions = usize::MAX)]
 pub(crate) struct Function {
+    #[returns(clone)]
     pub(crate) file: File,
+    #[returns(clone)]
     pub(crate) name: Name,
+    #[returns(clone)]
     pub(crate) ret_type_ref: Option<TypeRef>,
+    #[returns(clone)]
     pub(crate) doc: Option<Box<str>>,
+    #[returns(clone)]
     ptr: SyntaxNodePtr,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) params: Box<[ParamId]>,
 }
 

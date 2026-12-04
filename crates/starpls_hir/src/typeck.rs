@@ -1828,7 +1828,7 @@ impl Drop for CancelGuard<'_> {
 pub struct TyContext<'a> {
     db: &'a dyn Db,
     cx: &'a mut InferenceContext,
-    intrinsics: Intrinsics,
+    intrinsics: Intrinsics<'a>,
     shared_state: Arc<SharedState>,
 }
 

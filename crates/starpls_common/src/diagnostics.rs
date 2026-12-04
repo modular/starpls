@@ -32,4 +32,15 @@ pub enum DiagnosticTag {
 }
 
 #[salsa::accumulator]
-pub struct Diagnostics(Diagnostic);
+pub struct Diagnostics(pub Diagnostic);
+
+impl Diagnostics {
+    /// Accumulates the given diagnostic in the currently executing query.
+    pub fn push<Db>(db: &Db, diagnostic: Diagnostic)
+    where
+        Db: ?Sized + salsa::Database,
+    {
+        use salsa::Accumulator;
+        Diagnostics(diagnostic).accumulate(db)
+    }
+}
