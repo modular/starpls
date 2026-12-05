@@ -364,6 +364,398 @@ impl TyContext<'_> {
         }
     }
 
+    fn infer_call(
+        &mut self,
+        file: File,
+        expr: ExprId,
+        args: &[Argument],
+        arg_tys: &[Ty],
+        callee_ty: &Ty,
+    ) -> Ty {
+        let db = self.db;
+        let args_with_ty = args.iter().zip(arg_tys.iter());
+
+        // TODO(withered-magic): This is hilariously non-DRY, should probably clean this up at some point.
+        match callee_ty.kind() {
+            TyKind::Function(def) => {
+                let module = module(db, def.func().file(db));
+                let params = def.func().params(db).iter().copied();
+                let mut slots: Slots = params
+                    .clone()
+                    .map(|param| module[param].clone())
+                    .collect::<Vec<_>>()[..]
+                    .into();
+                let errors = slots.assign_args(args, None).0;
+
+                for error in errors {
+                    self.add_expr_diagnostic_error(file, error.expr, error.message);
+                }
+
+                let mut missing_params = Vec::new();
+
+                // Validate argument types.
+                for (param, slot) in params.zip(slots.slots) {
+                    let hir_param = &module[param];
+                    let param_ty = resolve_type_ref_opt(self, hir_param.type_ref(), def.stmt());
+
+                    // TODO(withered-magic): Deduplicate the following logic for
+                    // validating providers, as it's currently shared between
+                    // the handlers for `Function`s, `IntrinsicFunction`s, and
+                    // `BuiltinFunction`s.
+                    let mut validate_provider = |provider| match provider {
+                        SlotProvider::Missing => {
+                            if !hir_param.is_optional() {
+                                let name = hir_param.name();
+                                if !name.is_missing() {
+                                    missing_params.push(name.clone());
+                                }
+                            }
+                        }
+                        SlotProvider::Single(expr, index) => {
+                            let ty = &arg_tys[index];
+                            if !assign_tys(db, ty, &param_ty) {
+                                self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
+                            }
+                        }
+                        _ => {}
+                    };
+
+                    match slot {
+                        Slot::Positional { provider } | Slot::Keyword { provider, .. } => {
+                            validate_provider(provider);
+                        }
+                        Slot::ArgsList { providers, .. } | Slot::KwargsDict { providers } => {
+                            providers.into_iter().for_each(validate_provider);
+                        }
+                    }
+                }
+
+                // Emit diagnostic for missing parameters.
+                if !missing_params.is_empty() {
+                    let mut message = String::from("Argument missing for parameter(s) ");
+                    for (i, name) in missing_params.into_iter().enumerate() {
+                        if i > 0 {
+                            message.push_str(", ");
+                        }
+                        message.push('"');
+                        message.push_str(name.as_str());
+                        message.push('"');
+                    }
+
+                    self.add_expr_diagnostic_error(file, expr, message);
+                }
+
+                def.func()
+                    .ret_type_ref(db)
+                    .map(|type_ref| resolve_type_ref(self, &type_ref, def.stmt()).0)
+                    .unwrap_or_else(|| self.unknown_ty())
+            }
+            TyKind::IntrinsicFunction(func, subst) => {
+                let params = func.params(db);
+                let mut slots: Slots = params[..].into();
+                let errors = slots.assign_args(args, None).0;
+
+                for error in errors {
+                    self.add_expr_diagnostic_error(file, error.expr, error.message);
+                }
+
+                // Validate argument types.
+                for (param, slot) in params.iter().zip(slots.slots) {
+                    let param_ty = match param {
+                        IntrinsicFunctionParam::Positional { ty, .. }
+                        | IntrinsicFunctionParam::Keyword { ty, .. }
+                        | IntrinsicFunctionParam::ArgsList { ty } => ty.clone(),
+                        IntrinsicFunctionParam::KwargsDict => self.any_ty(),
+                    }
+                    .substitute(&subst.args);
+
+                    let mut validate_provider = |provider| match provider {
+                        SlotProvider::Missing => {
+                            if !param.is_optional() {
+                                self.add_expr_diagnostic_error(
+                                    file,
+                                    expr,
+                                    format!(
+                                        "Missing expected argument of type \"{}\"",
+                                        param_ty.display(db).alt()
+                                    ),
+                                );
+                            }
+                        }
+                        SlotProvider::Single(expr, index) => {
+                            let ty = &arg_tys[index];
+                            if !assign_tys(db, ty, &param_ty) {
+                                self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
+                            }
+                            if let IntrinsicFunctionParam::Keyword {
+                                name, deprecated, ..
+                            } = param
+                            {
+                                if *deprecated {
+                                    let source_map = source_map(self.db, file);
+                                    let arg_name_node = source_map
+                                        .expr_map_back
+                                        .get(&expr)
+                                        .and_then(|arg_value_ptr| {
+                                            arg_value_ptr
+                                                .syntax_node_ptr()
+                                                .try_to_node(&parse(self.db, file).syntax(self.db))
+                                        })
+                                        .and_then(|arg_value_node| arg_value_node.parent())
+                                        .and_then(ast::KeywordArgument::cast)
+                                        .and_then(|keyword_arg| keyword_arg.name());
+                                    if let Some(arg_name_node) = arg_name_node {
+                                        self.add_diagnostic_for_range(
+                                            file,
+                                            Severity::Info,
+                                            arg_name_node.syntax().text_range(),
+                                            Some(vec![DiagnosticTag::Deprecated]),
+                                            format!("Argument \"{}\" is deprecated", name.as_str()),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    };
+
+                    match slot {
+                        Slot::Positional { provider } | Slot::Keyword { provider, .. } => {
+                            validate_provider(provider)
+                        }
+                        Slot::ArgsList { providers, .. } | Slot::KwargsDict { providers } => {
+                            providers.into_iter().for_each(validate_provider);
+                        }
+                    }
+                }
+
+                func.maybe_unique_ret_type(db, args_with_ty)
+                    .unwrap_or_else(|| func.ret_ty(db).substitute(&subst.args))
+            }
+            TyKind::BuiltinFunction(func) => {
+                let params = func.params(db);
+                let mut slots: Slots = params[..].into();
+                let errors = slots.assign_args(args, None).0;
+
+                for error in errors {
+                    self.add_expr_diagnostic_error(file, error.expr, error.message);
+                }
+
+                let mut missing_params = Vec::new();
+
+                // Validate argument types.
+                for (param, slot) in params.iter().zip(slots.slots) {
+                    let param_ty = resolve_type_ref_opt(self, param.type_ref(), None);
+                    let mut validate_provider = |provider| match provider {
+                        SlotProvider::Missing => {
+                            if param.is_mandatory() {
+                                let name = param.name();
+                                if !name.is_missing() {
+                                    missing_params.push(name.clone());
+                                }
+                            }
+                        }
+                        SlotProvider::Single(expr, index) => {
+                            let ty = &arg_tys[index];
+                            if !assign_tys(db, ty, &param_ty) {
+                                self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
+                            }
+                        }
+                        _ => {}
+                    };
+
+                    match slot {
+                        Slot::Positional { provider } | Slot::Keyword { provider, .. } => {
+                            validate_provider(provider)
+                        }
+                        Slot::ArgsList { providers, .. } | Slot::KwargsDict { providers } => {
+                            providers.into_iter().for_each(validate_provider);
+                        }
+                    }
+                }
+
+                // Emit diagnostic for missing parameters.
+                if !missing_params.is_empty() {
+                    let mut message = String::from("Argument missing for parameter(s) ");
+                    for (i, name) in missing_params.into_iter().enumerate() {
+                        if i > 0 {
+                            message.push_str(", ");
+                        }
+                        message.push('"');
+                        message.push_str(name.as_str());
+                        message.push('"');
+                    }
+
+                    self.add_expr_diagnostic_error(file, expr, message);
+                }
+
+                func.maybe_unique_ret_type(self, file, expr, args_with_ty)
+                    .unwrap_or_else(|| resolve_type_ref(self, func.ret_type_ref(db), None).0)
+            }
+            TyKind::Rule(rule) => {
+                let mut slots = Slots::from_rule(db, rule);
+                let mut missing_attrs = Vec::new();
+                slots.assign_args(args, None);
+
+                // Validate argument types.
+                for ((name, attr), slot) in rule.attrs(db).zip(slots.slots) {
+                    let expected_ty = attr.expected_ty();
+                    if let Slot::Keyword { provider, .. } = slot {
+                        match provider {
+                            SlotProvider::Single(expr, index) => {
+                                let ty = &arg_tys[index];
+                                if !assign_tys(db, ty, &expected_ty) {
+                                    self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), expected_ty.display(self.db).alt()));
+                                }
+                            }
+                            SlotProvider::Missing if attr.mandatory => {
+                                missing_attrs.push(name);
+                            }
+
+                            _ => {}
+                        }
+                    }
+                }
+
+                // Emit diagnostic for missing attributes.
+                if !missing_attrs.is_empty() {
+                    let mut message = String::from("Argument missing for attribute(s) ");
+                    for (i, name) in missing_attrs.iter().enumerate() {
+                        if i > 0 {
+                            message.push_str(", ");
+                        }
+                        message.push('"');
+                        message.push_str(name.as_str());
+                        message.push('"');
+                    }
+
+                    self.add_expr_diagnostic_error(file, expr, message);
+                }
+
+                self.none_ty()
+            }
+            TyKind::Provider(provider) | TyKind::ProviderRawConstructor(_, provider) => {
+                TyKind::ProviderInstance(provider.clone()).intern()
+            }
+            TyKind::Tag(tag_class) => {
+                // TODO(withered-magic): Much of this logic is duplicated from handling `TyKind::Rule` above.
+                let mut slots = Slots::from_tag_class(tag_class);
+                slots.assign_args(args, None);
+
+                let mut missing_attrs = Vec::new();
+
+                // Validate argument types.
+                for (data, slot) in tag_class
+                    .attrs
+                    .iter()
+                    .flat_map(|attrs| attrs.iter())
+                    .zip(slots.slots)
+                {
+                    let expected_ty = data.attr.expected_ty();
+                    if let Slot::Keyword { provider, .. } = slot {
+                        match provider {
+                            SlotProvider::Single(expr, index) => {
+                                let ty = &arg_tys[index];
+                                if !assign_tys(db, ty, &expected_ty) {
+                                    self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), expected_ty.display(self.db).alt()));
+                                }
+                            }
+                            SlotProvider::Missing if data.attr.mandatory => {
+                                missing_attrs.push(&data.name);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // Emit diagnostic for missing parameters.
+                if !missing_attrs.is_empty() {
+                    let mut message = String::from("Argument missing for attribute(s) ");
+                    for (i, name) in missing_attrs.iter().enumerate() {
+                        if i > 0 {
+                            message.push_str(", ");
+                        }
+                        message.push('"');
+                        message.push_str(name.as_str());
+                        message.push('"');
+                    }
+
+                    self.add_expr_diagnostic_error(file, expr, message);
+                }
+
+                self.none_ty()
+            }
+            TyKind::Macro(makro) => {
+                let mut slots = Slots::from_macro(makro);
+                let mut missing_attrs = Vec::new();
+                slots.assign_args(args, None);
+
+                // Check for any disallowed attributes.
+                for arg in args.iter() {
+                    eprintln!("{:?}", arg);
+                    match arg {
+                        Argument::Keyword { name, expr }
+                            if makro.disallowed_attrs().any(|n| n == name) =>
+                        {
+                            self.add_expr_diagnostic_error(
+                                file,
+                                *expr,
+                                format!("Cannot set attribute \"{}\"", name.as_str()),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Validate attribute types.
+                for ((name, attr), slot) in makro.attrs().zip(slots.slots) {
+                    let expected_ty = attr.expected_ty();
+                    if let Slot::Keyword { provider, .. } = slot {
+                        match provider {
+                            SlotProvider::Single(expr, index) => {
+                                let ty = &arg_tys[index];
+                                if !assign_tys(db, ty, &expected_ty) {
+                                    self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), expected_ty.display(self.db).alt()));
+                                }
+                            }
+                            SlotProvider::Missing if attr.mandatory => {
+                                missing_attrs.push(name);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // Emit diagnostic for missing attributes.
+                if !missing_attrs.is_empty() {
+                    let mut message = String::from("Argument missing for attribute(s) ");
+                    for (i, name) in missing_attrs.iter().enumerate() {
+                        if i > 0 {
+                            message.push_str(", ");
+                        }
+                        message.push('"');
+                        message.push_str(name.as_str());
+                        message.push('"');
+                    }
+
+                    self.add_expr_diagnostic_error(file, expr, message);
+                }
+
+                self.none_ty()
+            }
+            TyKind::Union(tys) => Ty::union(
+                tys.iter()
+                    .map(|ty| self.infer_call(file, expr, args, arg_tys, ty)),
+            ),
+            TyKind::Unknown | TyKind::Any | TyKind::Unbound => self.unknown_ty(),
+            _ => self.add_expr_diagnostic_warning_ty(
+                file,
+                expr,
+                format!("Type \"{}\" is not callable", callee_ty.display(db).alt()),
+            ),
+        }
+    }
+
     pub(crate) fn infer_expr(&mut self, file: File, expr: ExprId) -> Ty {
         if let Some(ty) = self
             .cx
@@ -700,394 +1092,7 @@ impl TyContext<'_> {
                         },
                     })
                     .collect();
-                let args_with_ty = args.iter().zip(arg_tys.iter());
-
-                // TODO(withered-magic): This is hilariously non-DRY, should probably clean this up at some point.
-                match callee_ty.kind() {
-                    TyKind::Function(def) => {
-                        let module = module(db, def.func().file(db));
-                        let params = def.func().params(db).iter().copied();
-                        let mut slots: Slots = params
-                            .clone()
-                            .map(|param| module[param].clone())
-                            .collect::<Vec<_>>()[..]
-                            .into();
-                        let errors = slots.assign_args(args, None).0;
-
-                        for error in errors {
-                            self.add_expr_diagnostic_error(file, error.expr, error.message);
-                        }
-
-                        let mut missing_params = Vec::new();
-
-                        // Validate argument types.
-                        for (param, slot) in params.zip(slots.slots) {
-                            let hir_param = &module[param];
-                            let param_ty =
-                                resolve_type_ref_opt(self, hir_param.type_ref(), def.stmt());
-
-                            // TODO(withered-magic): Deduplicate the following logic for
-                            // validating providers, as it's currently shared between
-                            // the handlers for `Function`s, `IntrinsicFunction`s, and
-                            // `BuiltinFunction`s.
-                            let mut validate_provider = |provider| match provider {
-                                SlotProvider::Missing => {
-                                    if !hir_param.is_optional() {
-                                        let name = hir_param.name();
-                                        if !name.is_missing() {
-                                            missing_params.push(name.clone());
-                                        }
-                                    }
-                                }
-                                SlotProvider::Single(expr, index) => {
-                                    let ty = &arg_tys[index];
-                                    if !assign_tys(db, ty, &param_ty) {
-                                        self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
-                                    }
-                                }
-                                _ => {}
-                            };
-
-                            match slot {
-                                Slot::Positional { provider } | Slot::Keyword { provider, .. } => {
-                                    validate_provider(provider);
-                                }
-                                Slot::ArgsList { providers, .. }
-                                | Slot::KwargsDict { providers } => {
-                                    providers.into_iter().for_each(validate_provider);
-                                }
-                            }
-                        }
-
-                        // Emit diagnostic for missing parameters.
-                        if !missing_params.is_empty() {
-                            let mut message = String::from("Argument missing for parameter(s) ");
-                            for (i, name) in missing_params.into_iter().enumerate() {
-                                if i > 0 {
-                                    message.push_str(", ");
-                                }
-                                message.push('"');
-                                message.push_str(name.as_str());
-                                message.push('"');
-                            }
-
-                            self.add_expr_diagnostic_error(file, expr, message);
-                        }
-
-                        def.func()
-                            .ret_type_ref(db)
-                            .map(|type_ref| resolve_type_ref(self, &type_ref, def.stmt()).0)
-                            .unwrap_or_else(|| self.unknown_ty())
-                    }
-                    TyKind::IntrinsicFunction(func, subst) => {
-                        let params = func.params(db);
-                        let mut slots: Slots = params[..].into();
-                        let errors = slots.assign_args(args, None).0;
-
-                        for error in errors {
-                            self.add_expr_diagnostic_error(file, error.expr, error.message);
-                        }
-
-                        // Validate argument types.
-                        for (param, slot) in params.iter().zip(slots.slots) {
-                            let param_ty = match param {
-                                IntrinsicFunctionParam::Positional { ty, .. }
-                                | IntrinsicFunctionParam::Keyword { ty, .. }
-                                | IntrinsicFunctionParam::ArgsList { ty } => ty.clone(),
-                                IntrinsicFunctionParam::KwargsDict => self.any_ty(),
-                            }
-                            .substitute(&subst.args);
-
-                            let mut validate_provider = |provider| match provider {
-                                SlotProvider::Missing => {
-                                    if !param.is_optional() {
-                                        self.add_expr_diagnostic_error(
-                                            file,
-                                            expr,
-                                            format!(
-                                                "Missing expected argument of type \"{}\"",
-                                                param_ty.display(db).alt()
-                                            ),
-                                        );
-                                    }
-                                }
-                                SlotProvider::Single(expr, index) => {
-                                    let ty = &arg_tys[index];
-                                    if !assign_tys(db, ty, &param_ty) {
-                                        self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
-                                    }
-                                    if let IntrinsicFunctionParam::Keyword {
-                                        name,
-                                        deprecated,
-                                        ..
-                                    } = param
-                                    {
-                                        if *deprecated {
-                                            let source_map = source_map(self.db, file);
-                                            let arg_name_node = source_map
-                                                .expr_map_back
-                                                .get(&expr)
-                                                .and_then(|arg_value_ptr| {
-                                                    arg_value_ptr.syntax_node_ptr().try_to_node(
-                                                        &parse(self.db, file).syntax(self.db),
-                                                    )
-                                                })
-                                                .and_then(|arg_value_node| arg_value_node.parent())
-                                                .and_then(ast::KeywordArgument::cast)
-                                                .and_then(|keyword_arg| keyword_arg.name());
-                                            if let Some(arg_name_node) = arg_name_node {
-                                                self.add_diagnostic_for_range(
-                                                    file,
-                                                    Severity::Info,
-                                                    arg_name_node.syntax().text_range(),
-                                                    Some(vec![DiagnosticTag::Deprecated]),
-                                                    format!(
-                                                        "Argument \"{}\" is deprecated",
-                                                        name.as_str()
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            };
-
-                            match slot {
-                                Slot::Positional { provider } | Slot::Keyword { provider, .. } => {
-                                    validate_provider(provider)
-                                }
-                                Slot::ArgsList { providers, .. }
-                                | Slot::KwargsDict { providers } => {
-                                    providers.into_iter().for_each(validate_provider);
-                                }
-                            }
-                        }
-
-                        func.maybe_unique_ret_type(db, args_with_ty)
-                            .unwrap_or_else(|| func.ret_ty(db).substitute(&subst.args))
-                    }
-                    TyKind::BuiltinFunction(func) => {
-                        let params = func.params(db);
-                        let mut slots: Slots = params[..].into();
-                        let errors = slots.assign_args(args, None).0;
-
-                        for error in errors {
-                            self.add_expr_diagnostic_error(file, error.expr, error.message);
-                        }
-
-                        let mut missing_params = Vec::new();
-
-                        // Validate argument types.
-                        for (param, slot) in params.iter().zip(slots.slots) {
-                            let param_ty = resolve_type_ref_opt(self, param.type_ref(), None);
-                            let mut validate_provider = |provider| match provider {
-                                SlotProvider::Missing => {
-                                    if param.is_mandatory() {
-                                        let name = param.name();
-                                        if !name.is_missing() {
-                                            missing_params.push(name.clone());
-                                        }
-                                    }
-                                }
-                                SlotProvider::Single(expr, index) => {
-                                    let ty = &arg_tys[index];
-                                    if !assign_tys(db, ty, &param_ty) {
-                                        self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
-                                    }
-                                }
-                                _ => {}
-                            };
-
-                            match slot {
-                                Slot::Positional { provider } | Slot::Keyword { provider, .. } => {
-                                    validate_provider(provider)
-                                }
-                                Slot::ArgsList { providers, .. }
-                                | Slot::KwargsDict { providers } => {
-                                    providers.into_iter().for_each(validate_provider);
-                                }
-                            }
-                        }
-
-                        // Emit diagnostic for missing parameters.
-                        if !missing_params.is_empty() {
-                            let mut message = String::from("Argument missing for parameter(s) ");
-                            for (i, name) in missing_params.into_iter().enumerate() {
-                                if i > 0 {
-                                    message.push_str(", ");
-                                }
-                                message.push('"');
-                                message.push_str(name.as_str());
-                                message.push('"');
-                            }
-
-                            self.add_expr_diagnostic_error(file, expr, message);
-                        }
-
-                        func.maybe_unique_ret_type(self, file, expr, args_with_ty)
-                            .unwrap_or_else(|| {
-                                resolve_type_ref(self, func.ret_type_ref(db), None).0
-                            })
-                    }
-                    TyKind::Rule(rule) => {
-                        let mut slots = Slots::from_rule(db, rule);
-                        let mut missing_attrs = Vec::new();
-                        slots.assign_args(args, None);
-
-                        // Validate argument types.
-                        for ((name, attr), slot) in rule.attrs(db).zip(slots.slots) {
-                            let expected_ty = attr.expected_ty();
-                            if let Slot::Keyword { provider, .. } = slot {
-                                match provider {
-                                    SlotProvider::Single(expr, index) => {
-                                        let ty = &arg_tys[index];
-                                        if !assign_tys(db, ty, &expected_ty) {
-                                            self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), expected_ty.display(self.db).alt()));
-                                        }
-                                    }
-                                    SlotProvider::Missing if attr.mandatory => {
-                                        missing_attrs.push(name);
-                                    }
-
-                                    _ => {}
-                                }
-                            }
-                        }
-
-                        // Emit diagnostic for missing attributes.
-                        if !missing_attrs.is_empty() {
-                            let mut message = String::from("Argument missing for attribute(s) ");
-                            for (i, name) in missing_attrs.iter().enumerate() {
-                                if i > 0 {
-                                    message.push_str(", ");
-                                }
-                                message.push('"');
-                                message.push_str(name.as_str());
-                                message.push('"');
-                            }
-
-                            self.add_expr_diagnostic_error(file, expr, message);
-                        }
-
-                        self.none_ty()
-                    }
-                    TyKind::Provider(provider) | TyKind::ProviderRawConstructor(_, provider) => {
-                        TyKind::ProviderInstance(provider.clone()).intern()
-                    }
-                    TyKind::Tag(tag_class) => {
-                        // TODO(withered-magic): Much of this logic is duplicated from handling `TyKind::Rule` above.
-                        let mut slots = Slots::from_tag_class(tag_class);
-                        slots.assign_args(args, None);
-
-                        let mut missing_attrs = Vec::new();
-
-                        // Validate argument types.
-                        for (data, slot) in tag_class
-                            .attrs
-                            .iter()
-                            .flat_map(|attrs| attrs.iter())
-                            .zip(slots.slots)
-                        {
-                            let expected_ty = data.attr.expected_ty();
-                            if let Slot::Keyword { provider, .. } = slot {
-                                match provider {
-                                    SlotProvider::Single(expr, index) => {
-                                        let ty = &arg_tys[index];
-                                        if !assign_tys(db, ty, &expected_ty) {
-                                            self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), expected_ty.display(self.db).alt()));
-                                        }
-                                    }
-                                    SlotProvider::Missing if data.attr.mandatory => {
-                                        missing_attrs.push(&data.name);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-
-                        // Emit diagnostic for missing parameters.
-                        if !missing_attrs.is_empty() {
-                            let mut message = String::from("Argument missing for attribute(s) ");
-                            for (i, name) in missing_attrs.iter().enumerate() {
-                                if i > 0 {
-                                    message.push_str(", ");
-                                }
-                                message.push('"');
-                                message.push_str(name.as_str());
-                                message.push('"');
-                            }
-
-                            self.add_expr_diagnostic_error(file, expr, message);
-                        }
-
-                        self.none_ty()
-                    }
-                    TyKind::Macro(makro) => {
-                        let mut slots = Slots::from_macro(makro);
-                        let mut missing_attrs = Vec::new();
-                        slots.assign_args(args, None);
-
-                        // Check for any disallowed attributes.
-                        for arg in args.iter() {
-                            eprintln!("{:?}", arg);
-                            match arg {
-                                Argument::Keyword { name, expr }
-                                    if makro.disallowed_attrs().any(|n| n == name) =>
-                                {
-                                    self.add_expr_diagnostic_error(
-                                        file,
-                                        *expr,
-                                        format!("Cannot set attribute \"{}\"", name.as_str()),
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        // Validate attribute types.
-                        for ((name, attr), slot) in makro.attrs().zip(slots.slots) {
-                            let expected_ty = attr.expected_ty();
-                            if let Slot::Keyword { provider, .. } = slot {
-                                match provider {
-                                    SlotProvider::Single(expr, index) => {
-                                        let ty = &arg_tys[index];
-                                        if !assign_tys(db, ty, &expected_ty) {
-                                            self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), expected_ty.display(self.db).alt()));
-                                        }
-                                    }
-                                    SlotProvider::Missing if attr.mandatory => {
-                                        missing_attrs.push(name);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-
-                        // Emit diagnostic for missing attributes.
-                        if !missing_attrs.is_empty() {
-                            let mut message = String::from("Argument missing for attribute(s) ");
-                            for (i, name) in missing_attrs.iter().enumerate() {
-                                if i > 0 {
-                                    message.push_str(", ");
-                                }
-                                message.push('"');
-                                message.push_str(name.as_str());
-                                message.push('"');
-                            }
-
-                            self.add_expr_diagnostic_error(file, expr, message);
-                        }
-
-                        self.none_ty()
-                    }
-                    TyKind::Unknown | TyKind::Any | TyKind::Unbound => self.unknown_ty(),
-                    _ => self.add_expr_diagnostic_warning_ty(
-                        file,
-                        expr,
-                        format!("Type \"{}\" is not callable", callee_ty.display(db).alt()),
-                    ),
-                }
+                self.infer_call(file, expr, args, &arg_tys, &callee_ty)
             }
             Expr::Tuple { exprs } => TyKind::Tuple(Tuple::Simple(
                 exprs
