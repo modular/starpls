@@ -2528,3 +2528,55 @@ s = {} if True else {"": 1} | {1: ""}
         "#]],
     );
 }
+
+#[test]
+fn test_call_union() {
+    check_infer(
+        r#"
+def a():
+    # type: () -> int
+    return 0
+
+def b():
+    # type: () -> int
+    return 1
+
+c = (a if True else b)()
+
+def _d(ctx):
+    pass
+
+d = rule(
+    implementation=_d
+)
+
+def e(name):
+    pass
+
+f = (d if True else e)(name="123")
+"#,
+        expect![[r#"
+            43..44 "0": Literal[0]
+            88..89 "1": Literal[1]
+            91..92 "c": int
+            96..97 "a": def a() -> int
+            101..105 "True": Literal[True]
+            111..112 "b": def b() -> int
+            96..112 "a if True else b": def a() -> int | def b() -> int
+            95..113 "(a if True else b)": def a() -> int | def b() -> int
+            95..115 "(a if True else b)()": int
+            140..141 "d": rule
+            144..148 "rule": def rule(*args, **kwargs) -> Unknown
+            169..171 "_d": def _d(ctx) -> Unknown
+            144..173 "rule(\n    implementation=_d\n)": rule
+            198..199 "f": None | Unknown
+            203..204 "d": rule
+            208..212 "True": Literal[True]
+            218..219 "e": def e(name) -> Unknown
+            203..219 "d if True else e": rule | def e(name) -> Unknown
+            202..220 "(d if True else e)": rule | def e(name) -> Unknown
+            226..231 "\"123\"": Literal["123"]
+            202..232 "(d if True else e)(name=\"123\")": None | Unknown
+        "#]],
+    )
+}
