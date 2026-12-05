@@ -10,6 +10,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          bazel mod tidy --lockfile_mode=error
+          bazel mod graph --lockfile_mode=error
+
   build:
     runs-on: ubuntu-latest
     steps:
