@@ -743,6 +743,10 @@ impl TyContext<'_> {
 
                 self.none_ty()
             }
+            TyKind::Union(tys) => Ty::union(
+                tys.iter()
+                    .map(|ty| self.infer_call(file, expr, args, arg_tys, ty)),
+            ),
             TyKind::Unknown | TyKind::Any | TyKind::Unbound => self.unknown_ty(),
             _ => self.add_expr_diagnostic_warning_ty(
                 file,
