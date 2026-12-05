@@ -1,6 +1,7 @@
 use std::fmt::Debug;
 use std::path::PathBuf;
 
+use salsa::Accumulator;
 use starpls_bazel::APIContext;
 use starpls_syntax::line_index as syntax_line_index;
 use starpls_syntax::parse_module;
@@ -17,16 +18,6 @@ pub use crate::diagnostics::Severity;
 
 mod diagnostics;
 mod util;
-
-#[salsa::jar(db = Db)]
-pub struct Jar(
-    Diagnostics,
-    File,
-    LineIndexResult,
-    Parse,
-    parse,
-    line_index_query,
-);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dialect {
@@ -63,7 +54,8 @@ pub enum ResolvedPath {
 }
 
 /// The base Salsa database. Supports file-related operations, like getting/setting file contents.
-pub trait Db: salsa::DbWithJar<Jar> {
+#[salsa::db]
+pub trait Db: salsa::Database {
     /// Creates a `File` in the database. This will overwrite the currently active
     /// `File` for the given `FileId`, if it exists.
     fn create_file(
@@ -109,12 +101,15 @@ pub enum FileInfo {
     },
 }
 
-#[salsa::input]
+#[salsa::input(debug)]
 pub struct File {
+    #[returns(copy)]
     pub id: FileId,
+    #[returns(copy)]
     pub dialect: Dialect,
+    #[returns(clone)]
     pub info: Option<FileInfo>,
-    #[return_ref]
+    #[returns(ref)]
     pub contents: String,
 }
 
@@ -133,12 +128,15 @@ impl File {
 }
 
 #[salsa::tracked]
-pub struct Parse {
+pub struct Parse<'db> {
+    #[returns(copy)]
     pub file: File,
+    #[tracked]
+    #[returns(ref)]
     module: ParseTree<Module>,
 }
 
-impl Parse {
+impl<'db> Parse<'db> {
     pub fn tree(&self, db: &dyn Db) -> Module {
         self.module(db).tree()
     }
@@ -148,39 +146,26 @@ impl Parse {
     }
 }
 
-#[salsa::tracked]
-pub fn parse(db: &dyn Db, file: File) -> Parse {
+#[salsa::tracked(returns(clone))]
+pub fn parse(db: &dyn Db, file: File) -> Parse<'_> {
     let parse = parse_module(file.contents(db), &mut |err| {
-        Diagnostics::push(
-            db,
-            Diagnostic {
-                message: err.message,
-                range: FileRange {
-                    file_id: file.id(db),
-                    range: err.range,
-                },
-                severity: Severity::Error,
-                tags: None,
+        Diagnostics(Diagnostic {
+            message: err.message,
+            range: FileRange {
+                file_id: file.id(db),
+                range: err.range,
             },
-        )
+            severity: Severity::Error,
+            tags: None,
+        })
+        .accumulate(db)
     });
     Parse::new(db, file, parse)
 }
 
-#[salsa::tracked]
-struct LineIndexResult {
-    #[return_ref]
-    pub inner: LineIndex,
-}
-
-#[salsa::tracked]
-fn line_index_query(db: &dyn Db, file: File) -> LineIndexResult {
-    let line_index = syntax_line_index(file.contents(db));
-    LineIndexResult::new(db, line_index)
-}
-
-pub fn line_index(db: &dyn Db, file: File) -> &LineIndex {
-    line_index_query(db, file).inner(db)
+#[salsa::tracked(returns(ref))]
+pub fn line_index(db: &dyn Db, file: File) -> LineIndex {
+    syntax_line_index(file.contents(db))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
