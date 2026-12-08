@@ -153,7 +153,7 @@ def
 A `def` statement creates a named function and assigns it to a variable.
 
 ```text
-DefStmt = 'def' identifier '(' [Parameters [',']] ')' ':' Suite .
+DefStmt = 'def' identifier '(' [Parameters [',']] ')' ['->' ReturnType] ':' Suite .
 ```
 
 Example:

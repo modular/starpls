@@ -33,6 +33,9 @@ pub(crate) fn parameter(p: &mut Parser) {
         }
         T![ident] => {
             assert!(name(p).is_some());
+            if p.eat(T![:]) {
+                union_type(p);
+            }
             if p.eat(T![=]) {
                 if p.at_kinds(EXPR_START) {
                     test(p);

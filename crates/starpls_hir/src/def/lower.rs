@@ -9,6 +9,7 @@ use starpls_syntax::ast::AstNode;
 use starpls_syntax::ast::AstPtr;
 use starpls_syntax::ast::AstToken;
 use starpls_syntax::ast::SyntaxNodePtr;
+use starpls_syntax::ast::Type;
 use starpls_syntax::ast::{self};
 use starpls_syntax::SyntaxNode;
 use starpls_syntax::SyntaxToken;
@@ -104,7 +105,10 @@ impl<'a> LoweringContext<'a> {
         let statement = match stmt {
             ast::Statement::Def(node) => {
                 let name = self.lower_name_opt(node.name());
-                let spec = self.lower_func_type_opt(node.spec());
+                // Prefer the type comment, fall back to type annotations
+                let spec = self
+                    .lower_func_type_opt(node.spec())
+                    .or_else(|| self.lower_func_type_opt_no_spec(&node));
                 let doc = node.doc().and_then(|doc| doc.value());
                 let params = self.lower_params_opt(
                     node.parameters(),
@@ -631,6 +635,27 @@ impl<'a> LoweringContext<'a> {
                 .unwrap_or(TypeRef::Unknown);
             FunctionTypeRef(params, ret_type_ref)
         })
+    }
+
+    fn lower_type_opt_no_spec(ty: Option<Type>) -> TypeRef {
+        ty.map(Self::lower_type).unwrap_or(TypeRef::Unknown)
+    }
+
+    fn lower_func_type_opt_no_spec(&self, node: &ast::DefStmt) -> Option<FunctionTypeRef> {
+        let params = match node.parameters() {
+            Some(params) => params
+                .parameters()
+                .map(|param| Self::lower_type_opt_no_spec(param.type_()))
+                .collect(),
+            None => vec![],
+        };
+        // TODO: We may want to treat unspecified types as None. Maybe a config setting?
+        // Maybe None if the param types are specified? That might be a good strategy,
+        // since it's relatively uncommon that a function takes no params and returns nothing.
+        // Maybe we can infer from the union of all return types?
+        let ret_type_ref = Self::lower_type_opt_no_spec(node.return_type());
+
+        Some(FunctionTypeRef(params, ret_type_ref))
     }
 
     fn lower_type(node: ast::Type) -> TypeRef {

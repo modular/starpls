@@ -160,6 +160,7 @@ pub enum SyntaxKind {
     SIMPLE_PARAMETER,      // def f(x, y="default")
     ARGS_LIST_PARAMETER,   // def f(*, *args)
     KWARGS_DICT_PARAMETER, // def f(**kwargs)
+    RETURN_TYPE,           // def f() -> bool
 
     SUITE,
     LOOP_VARIABLES,
@@ -237,6 +238,7 @@ macro_rules! T {
     [<<=] => { $ crate :: SyntaxKind :: LT_LT_EQ };
     [>>=] => { $ crate :: SyntaxKind :: GT_GT_EQ };
     [:] => { $ crate :: SyntaxKind :: COLON };
+    [->] => { $ crate :: SyntaxKind :: ARROW };
     [ignore] => { $ crate :: SyntaxKind :: IGNORE };
 }
 
