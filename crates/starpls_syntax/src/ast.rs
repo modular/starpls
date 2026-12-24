@@ -277,6 +277,7 @@ ast_node! {
     /// A function definition.
     DefStmt => DEF_STMT
     child parameters -> Parameters;
+    child return_type -> Type;
     child suite -> Suite;
     child name -> Name;
 }
@@ -835,6 +836,14 @@ impl Parameter {
         .and_then(|name| name.name())
         .map(|token| token.text().to_string())
     }
+
+    pub fn type_(&self) -> Option<Type> {
+        match self {
+            Parameter::Simple(param) => param.ptype(),
+            Parameter::ArgsList(_) => None,
+            Parameter::KwargsDict(_) => None,
+        }
+    }
 }
 
 impl AstNode for Parameter {
@@ -880,6 +889,7 @@ ast_node! {
     SimpleParameter => SIMPLE_PARAMETER
     child default -> Expression;
     child name -> Name;
+    child ptype -> Type;
 }
 
 ast_node! {

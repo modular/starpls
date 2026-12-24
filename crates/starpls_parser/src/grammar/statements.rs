@@ -39,7 +39,7 @@ pub(crate) fn statement(p: &mut Parser) {
 
 /// Parses a function definition.
 ///
-/// Grammar: `DefStmt = 'def' identifier '(' [Parameters [',']] ')' ':' Suite .`
+/// Grammar: `DefStmt = 'def' identifier '(' [Parameters [',']] ')' ['->' ReturnType] ':' Suite .`
 pub(crate) fn def_stmt(p: &mut Parser) {
     let m = p.start();
     p.bump(T![def]);
@@ -67,6 +67,12 @@ pub(crate) fn def_stmt(p: &mut Parser) {
             return;
         }
         param_marker.complete(p, PARAMETERS);
+
+        if p.eat(T![->]) {
+            let ret_type_marker = p.start();
+            type_comments::union_type(p);
+            ret_type_marker.complete(p, UNION_TYPE);
+        }
     } else {
         if p.current() != T![:] {
             p.error_recover_until("Expected parameter list", STMT_RECOVERY);
